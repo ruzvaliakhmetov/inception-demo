@@ -1,0 +1,60 @@
+diff --git a/inception/src/lib.rs b/inception/src/lib.rs
+index 1b85aad..20da5d0 100644
+--- a/inception/src/lib.rs
++++ b/inception/src/lib.rs
+@@ -28,13 +28,6 @@ fn get_scaled_outline(font: &Font, glyph: u32, scale_factor: f64) -> Vec<BezPath
+     paths
+ }
+ 
+-// Silly little utility function to convert between the point
+-// representations in kurbo and the point representations in the
+-// rasterizer.
+-fn p(p: kurbo::Point) -> ab_glyph_rasterizer::Point {
+-    ab_glyph_rasterizer::point(p.x as f32, p.y as f32)
+-}
+-
+ // This is the rasterizer, which turns curves coming from the
+ // "inner font" into a series of pixel components and positions
+ // them.
+@@ -44,12 +37,24 @@ fn rasterize(
+     cluster: u32,
+     pixel_size: f32,
+ ) -> Vec<Glyph> {
+-    // Our pixel grid will have the same *unit* height and width
+-    // as the glyph we're rasterizing, but we divide by the pixel
+-    // height to work out the number of pixels in the grid.
+-    let width = (((glyph_metrics.x_bearing + glyph_metrics.width) as f32 + 0.5) / pixel_size).ceil()
+-        as usize;
+-    let height = (-glyph_metrics.height as f32 / pixel_size).ceil() as usize;
++    // The pixel grid covers the whole glyph box, *including* whatever sits
++    // below the baseline or left of the origin. Its corner is snapped to a
++    // whole pixel, so the baseline always falls on a pixel edge.
++    let left = glyph_metrics.x_bearing as f32;
++    let top = glyph_metrics.y_bearing as f32;
++    let x0 = (left / pixel_size).floor();
++    let y0 = ((top + glyph_metrics.height as f32) / pixel_size).floor();
++    let x1 = ((left + glyph_metrics.width as f32) / pixel_size).ceil();
++    let y1 = (top / pixel_size).ceil();
++    // Blank glyphs, such as the space, have nothing to draw.
++    if x1 <= x0 || y1 <= y0 {
++        return vec![];
++    }
++    // One spare pixel each way: outlines are scaled from unrounded points.
++    let width = (x1 - x0) as usize + 1;
++    let height = (y1 - y0) as usize + 1;
++    let p =
++        |point: kurbo::Point| ab_glyph_rasterizer::point(point.x as f32 - x0, point.y as f32 - y0);
+ 
+     // We create a new rasterizer; all this is handled in the
+     // ab_glyph_rasterizer library.
+@@ -92,8 +97,8 @@ fn rasterize(
+             x_advance: 0,
+             y_advance: 0,
+             flags: 0,
+-            x_offset: ((x as f32) * pixel_size) as i32,
+-            y_offset: ((y as f32) * pixel_size) as i32,
++            x_offset: ((x as f32 + x0) * pixel_size) as i32,
++            y_offset: ((y as f32 + y0) * pixel_size) as i32,
+         });
+     });
+     glyphs

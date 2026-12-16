@@ -1,0 +1,5 @@
+target/
+inception/inception.wasm
+
+# macOS system files
+.DS_Store

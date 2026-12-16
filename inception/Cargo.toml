@@ -1,0 +1,22 @@
+[package]
+name = "inception"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+harfbuzz-wasm = { git = "https://github.com/harfbuzz/harfbuzz-wasm-examples", rev = "74d4ab36a559711a6b1951ade42383435a4de5e8", features = ["kurbo"] }
+ab_glyph_rasterizer = "0.1.8"
+font-types = "0.12.7"
+
+[workspace]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

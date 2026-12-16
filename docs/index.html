@@ -1,0 +1,425 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Inception type tester</title>
+<meta name="claude:search" content="A type tester for Inception, a variable font that carries another font and its own WebAssembly rasterizer inside. Sliders on the left set pixel shape, resolution, weight, slant, cursive forms, size and line height; the text on the right is edited in place, through an invisible field laid over the SVG rendering. White pixel letters on red.">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#fff,#121212);--ink:light-dark(#141414,#f2f2f2);--dim:light-dark(#666,#a3a3a3);--line:light-dark(#dcdcdc,#3a3a3a);--red:light-dark(#e8321a,#d42a13);--mark:light-dark(#d42a13,#ff6a52)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+html,body{height:100%}
+body{margin:0;height:100dvh;display:grid;grid-template-columns:300px minmax(0,1fr);background:var(--bg);color:var(--ink);font:16px/1.4 Inner,system-ui,sans-serif;font-variation-settings:"wght" 520;overflow:hidden;-webkit-text-size-adjust:100%;text-size-adjust:100%}
+a{color:inherit;text-underline-offset:.2em;text-decoration-thickness:1px}
+:focus-visible{outline:2px solid var(--mark);outline-offset:2px}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+
+<style>
+#panel{display:flex;flex-direction:column;gap:16px;padding:24px;overflow-y:auto}
+h1{margin:0;font-size:34px;line-height:1.05;font-weight:inherit;font-variation-settings:"wght" 800}
+p{margin:0}
+#about{font-size:15px;color:var(--dim)}
+#about p+p{margin-top:8px}
+#controls{display:grid;gap:6px}
+#controls label{display:grid;grid-template-columns:1fr auto;font-size:15px}
+output{font-variant-numeric:tabular-nums;color:var(--dim)}
+input[type=range]{grid-column:1/-1;appearance:none;-webkit-appearance:none;width:100%;height:28px;margin:0;background:linear-gradient(var(--line) 0 0) center/100% 2px no-repeat;cursor:pointer;touch-action:pan-y}
+input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:18px;height:18px;border-radius:50%;background:var(--red);border:0}
+input[type=range]::-moz-range-thumb{width:18px;height:18px;border-radius:50%;background:var(--red);border:0}
+#foot{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:0 16px;font-size:15px}
+#foot label{display:flex;align-items:center;gap:10px;min-height:44px;cursor:pointer}
+#outline{width:18px;height:18px;margin:0;accent-color:var(--red)}
+#reset{font:inherit;font-variation-settings:inherit;color:inherit;background:none;border:0;padding:0;min-height:44px;text-decoration:underline;text-underline-offset:.2em;text-decoration-thickness:1px;cursor:pointer}
+#end{display:flex;flex-direction:column;align-items:flex-start;gap:8px;font-size:14px;color:var(--dim)}
+#end a{flex:none;padding-block:4px}
+#status{max-width:100%;font-variant-numeric:tabular-nums}
+#status.missing{color:var(--mark);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+@media (max-width:760px){
+  body{grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(0,1fr) auto}
+  #panel{order:2;gap:6px;padding:12px 16px 10px;max-height:56dvh}
+  h1,#about{display:none}
+  #controls{grid-template-columns:repeat(2,minmax(0,1fr));gap:2px 20px}
+  #end{flex-direction:row;align-items:center;justify-content:space-between;gap:16px}
+}
+</style>
+
+<form id="panel" autocomplete="off">
+  <h1>Inception</h1>
+  <div id="about">
+    <p>A font inside a font: three dots outside, Recursive inside, rasterized by the font’s own shaper.</p>
+    <p>From <a href="https://github.com/harfbuzz/harfbuzz-wasm-examples">harfbuzz-wasm-examples</a>, shaped with <a href="https://github.com/harfbuzz/harfrust">HarfRust</a>.</p>
+  </div>
+  <div id="controls"></div>
+  <div id="foot">
+    <label><input type="checkbox" id="outline"> Show the input field</label>
+    <button type="button" id="reset">Reset</button>
+  </div>
+  <div id="end">
+    <p id="status" role="status">Loading the shaper…</p>
+    <a href="https://harfbuzz.github.io/harfbuzz-wasm-examples/#inception">Original demo</a>
+  </div>
+</form>
+
+<style>
+#stage{background:var(--red);color:#fff;overflow:auto;-webkit-overflow-scrolling:touch}
+#page{position:relative;min-height:100%;display:grid}
+/* The render and the field share one box; the field only supplies positions. */
+#render{position:absolute;inset:0;width:100%;height:100%;overflow:visible;pointer-events:none;fill:currentColor}
+.type{font-family:Inner,ui-monospace,sans-serif;font-size:var(--size);line-height:var(--lead);font-variation-settings:var(--axes);font-weight:normal;font-synthesis:none;letter-spacing:0;text-rendering:geometricPrecision;white-space:pre-wrap;overflow-wrap:anywhere;hyphens:none;-webkit-hyphens:none}
+#field{position:relative;padding:clamp(16px,4vw,56px);outline:0;cursor:text;color:transparent;caret-color:#fff;-webkit-tap-highlight-color:transparent}
+#field::selection,#field *::selection{color:transparent;background:rgb(0 0 0/.3)}
+.outlined #field{-webkit-text-stroke:1px #000}
+.loading #field{color:#fff}
+#probe{position:absolute;top:0;left:0;visibility:hidden;pointer-events:none}
+#probe i{display:inline-block;width:0;height:0}
+</style>
+
+<main id="stage">
+  <div id="page" class="loading">
+    <svg id="render" aria-hidden="true"></svg>
+    <div id="field" class="type" contenteditable="plaintext-only" role="textbox" aria-multiline="true" aria-label="Text to shape" spellcheck="false" autocapitalize="off" autocorrect="off" translate="no" data-gramm="false">Every pixel here is a glyph. Click and type</div>
+    <div id="probe" class="type" aria-hidden="true">x<i></i></div>
+  </div>
+</main>
+
+<script type="module">
+const $ = (id) => document.getElementById(id);
+const page = $("page"), field = $("field"), render = $("render");
+const SVG = "http://www.w3.org/2000/svg";
+const UPEM = 1000;
+
+// ---------- Controls
+
+const controls = [
+  { id: "ROND", name: "Pixel shape", min: 0, max: 100, value: 100, axis: true },
+  { id: "opsz", name: "Optical size", min: 9, max: 200, value: 120, axis: true },
+  { id: "wght", name: "Weight", min: 400, max: 800, value: 600, axis: true },
+  { id: "slnt", name: "Slant", min: -15, max: 0, value: 0, step: 0.5, axis: true },
+  { id: "CRSV", name: "Cursive", min: 0, max: 1, value: 0.5, step: 0.01, axis: true },
+  { id: "size", name: "Size", min: 24, max: 240, value: 96, unit: " px" },
+  { id: "lead", name: "Line height", min: 0.9, max: 2, value: 1.15, step: 0.05 },
+];
+const axes = controls.filter((c) => c.axis);
+const inner = axes.slice(2); // the outer font passes these on to the inner one
+
+controls.find((c) => c.id === "size").value =
+  Math.round(Math.min(120, Math.max(44, $("stage").clientWidth / 7.5)));
+
+for (const c of controls) {
+  const label = document.createElement("label");
+  c.output = document.createElement("output");
+  c.input = document.createElement("input");
+  Object.assign(c.input, { type: "range", id: c.id, min: c.min, max: c.max, step: c.step ?? 1, value: c.value });
+  c.output.htmlFor = c.id;
+  label.append(c.name, c.output, c.input);
+  $("controls").append(label);
+  c.input.addEventListener("input", () => { apply(); redraw(c.axis); });
+}
+
+function apply() {
+  for (const c of controls) {
+    c.now = c.input.valueAsNumber;
+    c.output.textContent = String(c.now).replace("-", "−") + (c.unit ?? "");
+  }
+  const get = (id) => controls.find((c) => c.id === id).now;
+  page.style.setProperty("--size", `${get("size")}px`);
+  page.style.setProperty("--lead", get("lead"));
+  page.style.setProperty("--axes", inner.map((c) => `"${c.id}" ${c.now}`).join(","));
+}
+apply();
+
+$("reset").addEventListener("click", () => {
+  for (const c of controls) c.input.value = c.value;
+  apply();
+  redraw(true);
+});
+$("outline").addEventListener("change", (e) => page.classList.toggle("outlined", e.target.checked));
+$("panel").addEventListener("submit", (e) => e.preventDefault());
+
+// ---------- The invisible font: the `Font` table of Inception, made loadable
+
+function readTables(bytes) {
+  const v = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const tables = new Map();
+  for (let i = 0, p = 12; i < v.getUint16(4); i++, p += 16) {
+    const tag = String.fromCharCode(...bytes.subarray(p, p + 4));
+    tables.set(tag, bytes.subarray(v.getUint32(p + 8), v.getUint32(p + 8) + v.getUint32(p + 12)));
+  }
+  return tables;
+}
+
+function writeFont(tables) {
+  const list = [...tables].sort(([a], [b]) => (a < b ? -1 : 1));
+  const pad = (n) => (n + 3) & ~3;
+  let at = 12 + 16 * list.length;
+  const out = new Uint8Array(list.reduce((n, [, t]) => n + pad(t.length), at));
+  const v = new DataView(out.buffer);
+  const sum = (from, length) => {
+    let s = 0;
+    for (let i = 0; i < length; i += 4) s = (s + v.getUint32(from + i)) >>> 0;
+    return s;
+  };
+  const log = Math.floor(Math.log2(list.length));
+  v.setUint32(0, 0x00010000);
+  v.setUint16(4, list.length);
+  v.setUint16(6, 16 << log);
+  v.setUint16(8, log);
+  v.setUint16(10, 16 * list.length - (16 << log));
+  let head;
+  list.forEach(([tag, table], i) => {
+    const p = 12 + 16 * i;
+    out.set(table, at);
+    if (tag === "head") v.setUint32((head = at) + 8, 0);
+    for (let k = 0; k < 4; k++) out[p + k] = tag.charCodeAt(k);
+    v.setUint32(p + 4, sum(at, pad(table.length)));
+    v.setUint32(p + 8, at);
+    v.setUint32(p + 12, table.length);
+    at += pad(table.length);
+  });
+  v.setUint32(head + 8, (0xb1b0afba - sum(0, out.length)) >>> 0);
+  return out;
+}
+
+function innerFont(outer) {
+  const shell = readTables(outer);
+  const core = readTables(shell.get("Font"));
+  const view = (t) => new DataView(t.buffer, t.byteOffset, t.byteLength);
+
+  // The inner font was slimmed down, so it borrows the names and OS/2 of the
+  // outer one, with its own vertical metrics written in.
+  const os2 = shell.get("OS/2").slice(), hhea = view(core.get("hhea")), o = view(os2);
+  const ascent = hhea.getInt16(4), descent = hhea.getInt16(6);
+  o.setInt16(68, ascent);
+  o.setInt16(70, descent);
+  o.setInt16(72, hhea.getInt16(8));
+  o.setUint16(74, ascent);
+  o.setUint16(76, -descent);
+
+  // The shaper hands normalized coordinates straight over, past avar. With the
+  // outer font's axis records and no avar, CSS lands on the same instance.
+  const from = shell.get("fvar"), first = 16 + 20 * 2;
+  const fvar = new Uint8Array(16 + 20 * inner.length);
+  fvar.set(from.subarray(0, 16));
+  fvar.set(from.subarray(first, first + 20 * inner.length), 16);
+  view(fvar).setUint16(8, inner.length);
+  view(fvar).setUint16(12, 0);
+  view(fvar).setUint16(14, 4 + 4 * inner.length);
+
+  core.delete("avar");
+  core.set("OS/2", os2).set("name", shell.get("name")).set("fvar", fvar);
+  return { data: writeFont(core), coverage: coverage(view(core.get("cmap"))) };
+}
+
+// Characters the inner font can draw (format 4 cmap).
+function coverage(v) {
+  const chars = new Set();
+  const at = v.getUint32(8), n = v.getUint16(at + 6) / 2;
+  for (let i = 0; i < n; i++) {
+    const p = at + 14 + 2 * i;
+    const end = v.getUint16(p), start = v.getUint16(p + 2 + 2 * n);
+    const delta = v.getUint16(p + 2 + 4 * n), q = p + 2 + 6 * n, offset = v.getUint16(q);
+    for (let c = start; c <= end && c < 0xffff; c++) {
+      const g = offset ? v.getUint16(q + offset + 2 * (c - start)) : c;
+      if (g && (g + delta) & 0xffff) chars.add(c);
+    }
+  }
+  return chars;
+}
+
+// ---------- The shaper: HarfRust running the font's own Wasm table
+
+const utf8 = new TextEncoder(), ascii = new TextDecoder();
+let wasm, covered, pixels, pixelSize, shaped = new Map(), spent = 0;
+
+function call(fn, ...args) { // byte arrays go in as pointers
+  const held = args.filter((a) => a instanceof Uint8Array).map((a) => [a, wasm.alloc(a.length)]);
+  for (const [a, p] of held) new Uint8Array(wasm.memory.buffer).set(a, p);
+  const result = fn(...args.map((a) => held.find(([b]) => b === a)?.[1] ?? a));
+  for (const [a, p] of held) wasm.dealloc(p, a.length);
+  return result;
+}
+
+function setInstance() {
+  const tags = utf8.encode(axes.map((c) => c.id).join(""));
+  const values = new Uint8Array(new Float32Array(axes.map((c) => c.now)).buffer);
+  call(wasm.set_axes, tags, values, axes.length);
+  // Glyphs 2, 3 and 4 are the dots: one shape in three strengths.
+  pixels = [2, 3, 4].map((gid) => {
+    const length = wasm.outline(gid);
+    return ascii.decode(new Uint8Array(wasm.memory.buffer, wasm.outline_ptr(), length));
+  });
+  pixelSize = Math.round(wasm.outline_height());
+  shaped = new Map();
+}
+
+// One path per strength, in font units; kept until the instance changes.
+function shapeRun(text) {
+  let run = shaped.get(text);
+  if (run) return run;
+  const started = performance.now();
+  const bytes = utf8.encode(text);
+  const count = call(wasm.shape_text, bytes, bytes.length);
+  if (count < 0) throw new Error("The font’s shaper gave up on this text");
+  const glyphs = new Int32Array(wasm.memory.buffer, wasm.run_ptr(), count * 3 + 3);
+  const d = ["", "", ""];
+  let dots = 0;
+  for (let i = 0; i < count * 3; i += 3) {
+    const k = glyphs[i] - 2;
+    if (k < 0) continue;
+    d[k] += `M${glyphs[i + 1]} ${-glyphs[i + 2]}${pixels[k]}`;
+    dots++;
+  }
+  run = { d, dots };
+  spent += performance.now() - started;
+  shaped.set(text, run);
+  return run;
+}
+
+// ---------- Where the browser has put the text
+
+const range = document.createRange();
+const rects = (node, a, b) => {
+  range.setStart(node, a);
+  range.setEnd(node, b);
+  return [...range.getClientRects()].filter((r) => r.width > 0);
+};
+
+function layout() {
+  const origin = page.getBoundingClientRect();
+  const probe = $("probe");
+  const ascent = probe.lastChild.getBoundingClientRect().bottom - rects(probe.firstChild, 0, 1)[0].top;
+  const runs = [], missing = new Set();
+  const add = (text, r) => runs.push({ text, x: r.left - origin.left, y: r.top - origin.top + ascent });
+
+  const walker = document.createTreeWalker(field, NodeFilter.SHOW_TEXT);
+  for (let node; (node = walker.nextNode()); ) {
+    const text = node.data;
+    for (const c of text) {
+      if (!covered.has(c.codePointAt(0)) && /[^\s\p{C}\p{M}]/u.test(c)) missing.add(c);
+    }
+    for (let a = 0, b; a < text.length; a = b) {
+      const draws = (i) => i < text.length && covered.has(text.charCodeAt(i)) && /\S/.test(text[i]);
+      b = a + 1;
+      if (!draws(a)) continue;
+      while (draws(b)) b++;
+      const whole = rects(node, a, b);
+      if (whole.length === 1) { add(text.slice(a, b), whole[0]); continue; }
+      // A word broken across lines: find the breaks letter by letter.
+      let start = a, head;
+      for (let i = a; i < b; i++) {
+        const r = rects(node, i, i + 1)[0];
+        if (!r) continue;
+        if (head && Math.abs(r.top - head.top) > 1) { add(text.slice(start, i), head); start = i; head = r; }
+        head ??= r;
+      }
+      if (head) add(text.slice(start, b), head);
+    }
+  }
+  return { runs, missing };
+}
+
+// ---------- Drawing
+
+let nodes = new Map(); // run text -> groups already on the page
+let instanceStale = true, queued = 0;
+
+function draw() {
+  queued = 0;
+  if (!wasm) return;
+  const before = spent;
+  try {
+    if (instanceStale) { setInstance(); nodes = new Map(); instanceStale = false; }
+    const { runs, missing } = layout();
+    const scale = controls.find((c) => c.id === "size").now / UPEM;
+    const next = new Map(), order = [];
+    let dots = 0;
+    for (const { text, x, y } of runs) {
+      const run = shapeRun(text);
+      const g = nodes.get(text)?.pop() ?? group(run);
+      g.setAttribute("transform", `translate(${x.toFixed(3)} ${y.toFixed(3)}) scale(${scale})`);
+      if (!next.has(text)) next.set(text, []);
+      next.get(text).push(g);
+      order.push(g);
+      dots += run.dots;
+    }
+    nodes = next;
+    render.replaceChildren(...order);
+    report(dots, missing, spent - before);
+  } catch (error) {
+    $("status").textContent = `Could not shape the text: ${error.message ?? error}`;
+    console.error(error);
+  }
+}
+
+let lastTime = 0;
+function report(dots, missing, time) {
+  if (time) lastTime = time; // unchanged words come from the cache
+  const status = $("status");
+  status.classList.toggle("missing", missing.size > 0);
+  status.textContent = missing.size
+    ? `Not in the inner font: ${[...missing].join(" ")}`
+    : `${dots.toLocaleString("en")} dots, ${Math.round(UPEM / pixelSize)} px/em, ${lastTime.toFixed(lastTime < 10 ? 1 : 0)} ms`;
+}
+
+function group(run) {
+  const g = document.createElementNS(SVG, "g");
+  run.d.forEach((d, i) => {
+    if (!d) return;
+    const path = document.createElementNS(SVG, "path");
+    path.setAttribute("d", d);
+    if (i) path.setAttribute("opacity", [1, 170 / 255, 136 / 255][i]); // as in the font's CPAL
+    g.append(path);
+  });
+  return g;
+}
+
+function redraw(instance = false) {
+  instanceStale ||= instance === true;
+  queued ||= requestAnimationFrame(draw);
+}
+
+// ---------- The field
+
+if (field.contentEditable !== "plaintext-only") {
+  field.contentEditable = "true";
+  field.addEventListener("paste", (e) => {
+    e.preventDefault();
+    document.execCommand("insertText", false, e.clipboardData.getData("text/plain"));
+  });
+}
+field.addEventListener("input", redraw);
+new ResizeObserver(redraw).observe(field);
+
+// ---------- Start
+
+const load = async (url) => {
+  const response = await fetch(url);
+  if (!response.ok) throw new Error(`${url}: ${response.status}`);
+  return new Uint8Array(await response.arrayBuffer());
+};
+
+try {
+  const code = load("./shaper.wasm");
+  code.catch(() => {});
+  const font = await load("./Inception-VF.ttf");
+  const ghost = innerFont(font);
+  covered = ghost.coverage;
+  const face = new FontFace("Inner", ghost.data, { weight: "400 800" });
+  document.fonts.add(await face.load());
+
+  const { instance } = await WebAssembly.instantiate(await code, {});
+  wasm = instance.exports;
+  if (!call(wasm.load, font, font.length)) throw new Error("HarfRust could not read the font");
+  draw();
+  page.classList.remove("loading");
+} catch (error) {
+  $("status").textContent = `Could not start the shaper: ${error.message ?? error}`;
+  console.error(error);
+}
+</script>
+</body>
+</html>

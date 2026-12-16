@@ -1,0 +1,20 @@
+[package]
+name = "inception-shaper"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+harfrust = { git = "https://github.com/harfbuzz/harfrust", rev = "61fa4359c88257179e1791ec8255c407be4af0d3", default-features = false, features = ["libm", "wasm"] }
+
+[workspace]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
