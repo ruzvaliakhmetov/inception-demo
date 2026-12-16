@@ -81,15 +81,23 @@ pub unsafe extern "C" fn shape_text(ptr: *const u8, len: usize) -> i32 {
     STATE.with_borrow_mut(|s| {
         s.run.clear();
         let Some(font) = &s.font else { return -1 };
-        let mut buffer = Buffer::new();
-        buffer.push_str(text);
-        buffer.set_direction(Direction::LeftToRight);
-        buffer.guess_segment_properties();
-        // Only the embedded module: OpenType alone would give empty boxes.
-        let options = ShapeOptions::new().shapers(&[Shaper::Wasm]);
-        if shape(&ShaperFont::new(font), &mut buffer, options).is_err() {
+        let face = ShaperFont::new(font);
+        let attempt = || {
+            let mut buffer = Buffer::new();
+            buffer.push_str(text);
+            buffer.set_direction(Direction::LeftToRight);
+            buffer.guess_segment_properties();
+            // Only the embedded module: OpenType alone would give empty boxes.
+            let options = ShapeOptions::new().shapers(&[Shaper::Wasm]);
+            shape(&face, &mut buffer, options).map(|()| buffer)
+        };
+        // harfbuzz-wasm never destroys the inner font it makes for a call, and
+        // HarfRust lets one module instance hold 256 objects, so every 256th
+        // call fails. The failed instance is thrown away: a second attempt
+        // runs on a fresh one.
+        let Ok(buffer) = attempt().or_else(|_| attempt()) else {
             return -1;
-        }
+        };
         let (mut x, mut y) = (0, 0);
         for (info, pos) in buffer.glyph_infos().iter().zip(buffer.glyph_positions()) {
             s.run
