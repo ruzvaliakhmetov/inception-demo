@@ -1,201 +1,172 @@
-//! A tiny browser wrapper around HarfRust, with no JS glue: plain C exports.
-//!
-//! It runs the shaper that the font carries in its own `Wasm` table and hands
-//! back a flat list of `gid, x, y`, so the page can draw every pixel of a word
-//! as one SVG path instead of one DOM node per pixel.
+// This is going to be an example of embedding a rasterizer
+// inside a font, using the outlines of an "inner font" to
+// determine where the pixels are going to go. It's a scary
+// idea, but please trust me, the code is not too complicated
+// to follow! Come on, it's less than 200 lines.
 
-use harfrust::font::glyph::outline::{DrawMemory, DrawOptions, PathSink};
-use harfrust::font::Variation;
-use harfrust::{shape, Buffer, Direction, Font, GlyphId, ShapeOptions, Shaper, ShaperFont, Tag};
-use std::cell::RefCell;
-use std::fmt::Write as _;
+// First, we're going to need our rasterizing library.
+use ab_glyph_rasterizer::Rasterizer;
+use font_types::F2Dot14;
+// harfbuzz_wasm provides access to structures related to Harfbuzz
+// shaping.
+use harfbuzz_wasm::{debug, kurbo, Buffer, CGlyphExtents, Face, Font, Glyph, GlyphBuffer};
+// And kurbo is a library which helps manipulate curve structures.
+use harfbuzz_wasm::kurbo::{
+    Affine, BezPath,
+    PathSeg::{Cubic, Line, Quad},
+};
 
-#[derive(Default)]
-struct State {
-    base: Option<Font>,
-    font: Option<Font>,
-    run: Vec<i32>,
-    path: Vec<u8>,
-    height: f32,
+// Get the bezier paths of a glyph, by ID, and apply a scaling transform.
+fn get_scaled_outline(font: &Font, glyph: u32, scale_factor: f64) -> Vec<BezPath> {
+    let mut paths = font.get_outline(glyph);
+    let affine = Affine::scale(scale_factor);
+    for path in paths.iter_mut() {
+        path.apply_affine(affine);
+    }
+    paths
 }
 
-thread_local!(static STATE: RefCell<State> = RefCell::default());
+// This is the rasterizer, which turns curves coming from the
+// "inner font" into a series of pixel components and positions
+// them.
+fn rasterize(
+    glyph_metrics: CGlyphExtents,
+    paths: &[BezPath],
+    cluster: u32,
+    pixel_size: f32,
+) -> Vec<Glyph> {
+    // The pixel grid covers the whole glyph box, *including* whatever sits
+    // below the baseline or left of the origin. Its corner is snapped to a
+    // whole pixel, so the baseline always falls on a pixel edge.
+    //
+    // There is one spare pixel on every side. The metrics are rounded to whole
+    // units and the outline is not, so it can stick out a little, and the
+    // rasterizer drops a line that starts left of its first cell: the whole
+    // glyph then comes out on a grey background.
+    let left = glyph_metrics.x_bearing as f32;
+    let top = glyph_metrics.y_bearing as f32;
+    let x0 = (left / pixel_size).floor() - 1.0;
+    let y0 = ((top + glyph_metrics.height as f32) / pixel_size).floor() - 1.0;
+    let x1 = ((left + glyph_metrics.width as f32) / pixel_size).ceil() + 1.0;
+    let y1 = (top / pixel_size).ceil() + 1.0;
+    // Blank glyphs, such as the space, have nothing to draw.
+    if glyph_metrics.width == 0 || glyph_metrics.height == 0 {
+        return vec![];
+    }
+    let width = (x1 - x0) as usize;
+    let height = (y1 - y0) as usize;
+    let p =
+        |point: kurbo::Point| ab_glyph_rasterizer::point(point.x as f32 - x0, point.y as f32 - y0);
 
-/// Reserve `len` bytes for the page to write into.
-#[no_mangle]
-pub extern "C" fn alloc(len: usize) -> *mut u8 {
-    Box::leak(vec![0u8; len].into_boxed_slice()).as_mut_ptr()
-}
+    // We create a new rasterizer; all this is handled in the
+    // ab_glyph_rasterizer library.
+    let mut rasterizer = Rasterizer::new(width, height);
+    // And this is where we will put our list of positioned pixel
+    // glyphs.
+    let mut glyphs = vec![];
 
-/// Give back bytes reserved with `alloc`.
-/// # Safety
-/// `ptr` and `len` must come from one `alloc` call.
-#[no_mangle]
-pub unsafe extern "C" fn dealloc(ptr: *mut u8, len: usize) {
-    drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr, len)));
-}
-
-/// Parse the font. Returns its units per em, or 0 if it is not a font.
-/// # Safety
-/// `ptr` must point to `len` readable bytes.
-#[no_mangle]
-pub unsafe extern "C" fn load(ptr: *const u8, len: usize) -> u32 {
-    let data = std::slice::from_raw_parts(ptr, len).to_vec();
-    STATE.with_borrow_mut(|s| {
-        s.base = Font::new(data, 0);
-        s.font = s.base.clone();
-        s.base.as_ref().map_or(0, |f| f.units_per_em().into())
-    })
-}
-
-/// Set the instance. `tags` is `count` four-byte tags, `values` the matching
-/// user-space positions.
-/// # Safety
-/// Both pointers must cover `count` items.
-#[no_mangle]
-pub unsafe extern "C" fn set_axes(tags: *const [u8; 4], values: *const f32, count: usize) {
-    let tags = std::slice::from_raw_parts(tags, count);
-    let values = std::slice::from_raw_parts(values, count);
-    let axes: Vec<Variation> = tags
-        .iter()
-        .zip(values)
-        .map(|(tag, value)| Variation::new(Tag::new(tag), *value))
-        .collect();
-    STATE.with_borrow_mut(|s| {
-        s.font = s
-            .base
-            .as_ref()
-            .map(|f| f.instance_builder().variations(axes).build());
+    // Draw the paths onto the rasterizer.
+    for path in paths {
+        for seg in path.segments() {
+            match seg {
+                Line(l) => rasterizer.draw_line(p(l.p0), p(l.p1)),
+                Quad(q) => rasterizer.draw_quad(p(q.p0), p(q.p1), p(q.p2)),
+                Cubic(c) => rasterizer.draw_cubic(p(c.p0), p(c.p1), p(c.p2), p(c.p3)),
+            }
+        }
+    }
+    // Now let's look at all the results of rasterization.
+    rasterizer.for_each_pixel_2d(|x, y, alpha| {
+        // If there's no pixel here, move on.
+        if alpha < 0.1 {
+            return;
+        }
+        // Choose the appropriate color font glyph (white,
+        // light grey, dark grey) based on the coverage of
+        // this pixel.
+        let color = if alpha > 0.5 {
+            2
+        } else if alpha > 0.3 {
+            3
+        } else {
+            4
+        };
+        // Create an output glyph representing this pixel, at
+        // this color and this position.
+        glyphs.push(Glyph {
+            cluster,
+            codepoint: color,
+            x_advance: 0,
+            y_advance: 0,
+            flags: 0,
+            x_offset: ((x as f32 + x0) * pixel_size) as i32,
+            y_offset: ((y as f32 + y0) * pixel_size) as i32,
+        });
     });
-}
-
-/// Shape UTF-8 text with the font's own module. Returns the number of glyphs
-/// (read `run_ptr` for `gid, x, y` triples in font units), or -1 on failure.
-/// # Safety
-/// `ptr` must point to `len` readable bytes.
-#[no_mangle]
-pub unsafe extern "C" fn shape_text(ptr: *const u8, len: usize) -> i32 {
-    let Ok(text) = std::str::from_utf8(std::slice::from_raw_parts(ptr, len)) else {
-        return -1;
-    };
-    STATE.with_borrow_mut(|s| {
-        s.run.clear();
-        let Some(font) = &s.font else { return -1 };
-        let face = ShaperFont::new(font);
-        let attempt = || {
-            let mut buffer = Buffer::new();
-            buffer.push_str(text);
-            buffer.set_direction(Direction::LeftToRight);
-            buffer.guess_segment_properties();
-            // Only the embedded module: OpenType alone would give empty boxes.
-            let options = ShapeOptions::new().shapers(&[Shaper::Wasm]);
-            shape(&face, &mut buffer, options).map(|()| buffer)
-        };
-        // harfbuzz-wasm never destroys the inner font it makes for a call, and
-        // HarfRust lets one module instance hold 256 objects, so every 256th
-        // call fails. The failed instance is thrown away: a second attempt
-        // runs on a fresh one.
-        let Ok(buffer) = attempt().or_else(|_| attempt()) else {
-            return -1;
-        };
-        let (mut x, mut y) = (0, 0);
-        for (info, pos) in buffer.glyph_infos().iter().zip(buffer.glyph_positions()) {
-            s.run
-                .extend([info.glyph_id as i32, x + pos.x_offset, y + pos.y_offset]);
-            x += pos.x_advance;
-            y += pos.y_advance;
-        }
-        // The closing triple carries the total advance.
-        s.run.extend([-1, x, y]);
-        (s.run.len() / 3 - 1) as i32
-    })
+    glyphs
 }
 
 #[no_mangle]
-pub extern "C" fn run_ptr() -> *const i32 {
-    STATE.with_borrow(|s| s.run.as_ptr())
-}
+pub extern "C" fn shape(
+    _shape_plan: u32,
+    font_ref: u32,
+    buf_ref: u32,
+    _features: u32,
+    _num_features: u32,
+) -> i32 {
+    let font = Font::from_ref(font_ref);
+    let face = font.get_face();
 
-/// Write the outline of a glyph of the current instance as *relative* SVG
-/// path commands (y down, font units). Returns its length in bytes.
-#[no_mangle]
-pub extern "C" fn outline(gid: u32) -> usize {
-    STATE.with_borrow_mut(|s| {
-        let mut pen = RelativePen::default();
-        if let Some(glyph) = s
-            .font
-            .as_ref()
-            .and_then(|f| f.outline_glyphs().get(GlyphId::new(gid)))
-        {
-            let _ = glyph.draw(&DrawOptions::default(), DrawMemory::Scratch, &mut pen);
-        }
-        s.height = pen.top - pen.bottom;
-        s.path = pen.d.into_bytes();
-        s.path.len()
-    })
-}
+    // There's a table inside the font called "Font", so read
+    // that, and turn it into a Harfbuzz font structure.
+    let inner_font_blob = face.reference_table("Font");
+    let inner_face = Face::create(&inner_font_blob, 0).unwrap();
+    let inner_font = Font::create(&inner_face).unwrap();
 
-#[no_mangle]
-pub extern "C" fn outline_ptr() -> *const u8 {
-    STATE.with_borrow(|s| s.path.as_ptr())
-}
+    // Find the size of the pixel. This will already have been
+    // affected by variation on the opsz axis.
+    let pixel_size = -font.get_glyph_extents(2).height as f32;
 
-/// Height of the outline last written, in font units: the size of a pixel.
-#[no_mangle]
-pub extern "C" fn outline_height() -> f32 {
-    STATE.with_borrow(|s| s.height)
-}
+    // Take all the other variation axis settings and apply
+    // them to the inner font.
+    let coords = font.get_coords();
+    let coords_i32 = coords
+        .iter()
+        .map(|x| F2Dot14::from_f32(*x).to_bits() as i32)
+        .collect::<Vec<i32>>();
+    if coords.len() > 1 {
+        inner_font.set_coords(&coords_i32[2..]);
+    }
+    debug(&format!("New coordinates: {:?}", coords_i32));
 
-#[derive(Default)]
-struct RelativePen {
-    d: String,
-    x: f32,
-    y: f32,
-    start: (f32, f32),
-    top: f32,
-    bottom: f32,
-}
+    // Run ordinary OpenType shaping on the inner font, using
+    // the current buffer, and get the result.
+    inner_font.shape_with(buf_ref, "ot");
+    let mut buffer: GlyphBuffer = Buffer::from_ref(buf_ref);
 
-impl RelativePen {
-    fn delta(&self, x: f32, y: f32) -> (f32, f32) {
-        let r = |v: f32| (v * 100.0).round() / 100.0 + 0.0;
-        (r(x - self.x), r(self.y - y))
+    let mut new_glyphs: Vec<Glyph> = vec![];
+    for item in buffer.glyphs.iter_mut() {
+        // Find out how big the "inner" glyph would be.
+        let glyph_metrics = inner_font.get_glyph_extents(item.codepoint);
+        // Scale the paths based on the optical size.
+        let paths = get_scaled_outline(&inner_font, item.codepoint, (1.0 / pixel_size).into());
+        // Rasterize the inner glyph and add the glyphs represent the pixels to the output buffer
+        new_glyphs.extend(rasterize(glyph_metrics, &paths, item.cluster, pixel_size));
+        // The pixels were marks and had no space of their own, so we
+        // need to advance the cursor using an empty space glyph with
+        // the width of the scaled inner glyph.
+        let x_advance = (item.x_advance * face.get_upem() as i32) / (inner_face.get_upem() as i32);
+        new_glyphs.push(Glyph {
+            cluster: item.cluster,
+            codepoint: 1, // space,
+            x_advance,
+            y_advance: 0,
+            flags: 0,
+            x_offset: 0,
+            y_offset: 0,
+        });
     }
-    fn goto(&mut self, x: f32, y: f32) {
-        (self.x, self.y) = (x, y);
-        self.top = self.top.max(y);
-        self.bottom = self.bottom.min(y);
-    }
-}
-
-impl PathSink for RelativePen {
-    fn move_to(&mut self, x: f32, y: f32) {
-        let (dx, dy) = self.delta(x, y);
-        let _ = write!(self.d, "m{dx} {dy}");
-        self.start = (x, y);
-        self.goto(x, y);
-    }
-    fn line_to(&mut self, x: f32, y: f32) {
-        let (dx, dy) = self.delta(x, y);
-        let _ = write!(self.d, "l{dx} {dy}");
-        self.goto(x, y);
-    }
-    fn quad_to(&mut self, cx: f32, cy: f32, x: f32, y: f32) {
-        let (a, b) = self.delta(cx, cy);
-        let (c, d) = self.delta(x, y);
-        let _ = write!(self.d, "q{a} {b} {c} {d}");
-        self.goto(x, y);
-    }
-    fn curve_to(&mut self, ax: f32, ay: f32, bx: f32, by: f32, x: f32, y: f32) {
-        let (a, b) = self.delta(ax, ay);
-        let (c, d) = self.delta(bx, by);
-        let (e, f) = self.delta(x, y);
-        let _ = write!(self.d, "c{a} {b} {c} {d} {e} {f}");
-        self.goto(x, y);
-    }
-    fn close(&mut self) {
-        self.d.push('z');
-        let (x, y) = self.start;
-        self.goto(x, y);
-    }
+    // Send our new buffer back to the shaping engine.
+    buffer.glyphs = new_glyphs;
+    1
 }
